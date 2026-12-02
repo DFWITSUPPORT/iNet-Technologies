@@ -36,7 +36,7 @@ export default function MagnetPage({ slug }: { slug: MagnetSlug }) {
             <p className="text-sm text-muted-foreground mb-6">
               Free. Tell us who you are and we'll send it over.
             </p>
-            <LeadForm request={m.title} keyword={m.keyword} buttonLabel={`Send me the ${m.shortTitle}`} />
+            <LeadForm form={m.formId} request={m.title} keyword={m.keyword} buttonLabel={`Send me the ${m.shortTitle}`} />
           </div>
         </div>
       </header>

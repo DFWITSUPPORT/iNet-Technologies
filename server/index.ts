@@ -1,26 +1,18 @@
-import express, { type Request, Response, NextFunction } from "express";
+import express from "express";
 import { registerRoutes } from "./routes";
 import { serveStatic } from "./static";
 import { createServer } from "http";
+import { bodyParsers, errorHandler, parseTrustProxyHops, warnMissingLeadEnv } from "./http";
 
 const app = express();
 const httpServer = createServer(app);
 
-declare module "http" {
-  interface IncomingMessage {
-    rawBody: unknown;
-  }
-}
-
-app.use(
-  express.json({
-    verify: (req, _res, buf) => {
-      req.rawBody = buf;
-    },
-  }),
-);
-
-app.use(express.urlencoded({ extended: false }));
+// req.ip feeds the /api/lead rate limiter. Trust exactly N proxy hops (Replit: 1), never `true`,
+// so clients can't spoof X-Forwarded-For. Override with TRUST_PROXY_HOPS.
+app.set("trust proxy", parseTrustProxyHops(process.env.TRUST_PROXY_HOPS));
+app.disable("x-powered-by");
+app.use(...bodyParsers());
+warnMissingLeadEnv(process.env);
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
@@ -62,18 +54,7 @@ app.use((req, res, next) => {
 (async () => {
   await registerRoutes(httpServer, app);
 
-  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
-    console.error("Internal Server Error:", err);
-
-    if (res.headersSent) {
-      return next(err);
-    }
-
-    return res.status(status).json({ message });
-  });
+  app.use(errorHandler);
 
   // importantly only setup vite in development and after
   // setting up all the other routes so the catch-all route

@@ -180,6 +180,7 @@ export default function LawFirms() {
           </div>
           <div className="p-6 md:p-8 rounded-2xl bg-card border border-border">
             <LeadForm
+              form="law-firm-review"
               request="Law firm AI readiness review"
               keyword="law firm"
               buttonLabel="Request the readiness review"
