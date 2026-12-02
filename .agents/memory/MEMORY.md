@@ -1,0 +1,1 @@
+- [Import dependency installation](import-dependencies.md) — security filtering and locked transitive dependencies can block an otherwise compatible install.
