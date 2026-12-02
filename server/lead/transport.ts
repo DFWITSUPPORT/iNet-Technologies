@@ -77,23 +77,28 @@ export function createMailgunTransport(cfg: MailgunConfig, fetchImpl: typeof fet
 /** Reads MAILGUN_API_KEY, MAILGUN_DOMAIN, MAILGUN_REGION, LEAD_FROM_EMAIL, LEAD_TO_EMAIL. */
 export type LeadMailEnv = Record<string, string | undefined>;
 
-export const DEFAULT_LEAD_TO = "tim@dfwitexpert.com";
+const REQUIRED_ENV = ["MAILGUN_API_KEY", "MAILGUN_DOMAIN", "LEAD_FROM_EMAIL", "LEAD_TO_EMAIL"] as const;
+
+/** Names (never values) of missing or invalid lead-mail env vars. */
+export function missingLeadEnv(env: LeadMailEnv): string[] {
+  const missing: string[] = REQUIRED_ENV.filter((k) => !env[k]?.trim());
+  const region = (env.MAILGUN_REGION?.trim() || "us").toLowerCase();
+  if (region !== "us" && region !== "eu") missing.push("MAILGUN_REGION (must be us or eu)");
+  return missing;
+}
 
 /** Resolve transport + addresses from env. Throws MailConfigError (names only) if incomplete. */
 export function mailSetupFromEnv(env: LeadMailEnv): { transport: MailTransport; from: string; to: string } {
-  const required = ["MAILGUN_API_KEY", "MAILGUN_DOMAIN", "LEAD_FROM_EMAIL"] as const;
-  const missing: string[] = required.filter((k) => !env[k]?.trim());
-  const region = (env.MAILGUN_REGION?.trim() || "us").toLowerCase();
-  if (region !== "us" && region !== "eu") missing.push("MAILGUN_REGION (must be us or eu)");
+  const missing = missingLeadEnv(env);
   if (missing.length) throw new MailConfigError(missing);
 
   return {
     transport: createMailgunTransport({
       apiKey: env.MAILGUN_API_KEY!.trim(),
       domain: env.MAILGUN_DOMAIN!.trim(),
-      region: region as "us" | "eu",
+      region: (env.MAILGUN_REGION?.trim() || "us").toLowerCase() as "us" | "eu",
     }),
     from: env.LEAD_FROM_EMAIL!.trim(),
-    to: env.LEAD_TO_EMAIL?.trim() || DEFAULT_LEAD_TO,
+    to: env.LEAD_TO_EMAIL!.trim(),
   };
 }

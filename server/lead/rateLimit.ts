@@ -7,6 +7,36 @@ export interface RateLimiter {
   hit(key: string): number;
 }
 
+/**
+ * Rate-limit key for a client IP. IPv4 as-is; IPv6 collapsed to its /64, since one subscriber
+ * typically owns a whole /64 and could otherwise rotate addresses for free.
+ */
+export function rateKey(ip: string): string {
+  const addr = ip.replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, "").split("%")[0];
+  if (!addr.includes(":")) return addr;
+
+  let groups: string[];
+  let tail = addr;
+  // Embedded IPv4 tail (e.g. 64:ff9b::192.0.2.1) -> two hextets.
+  const v4 = tail.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number);
+    tail = tail.slice(0, -v4[0].length) + `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  if (tail.includes("::")) {
+    const [head, rest] = tail.split("::");
+    const h = head ? head.split(":") : [];
+    const r = rest ? rest.split(":") : [];
+    groups = [...h, ...Array(Math.max(0, 8 - h.length - r.length)).fill("0"), ...r];
+  } else {
+    groups = tail.split(":");
+  }
+  return `${groups
+    .slice(0, 4)
+    .map((g) => (parseInt(g || "0", 16) || 0).toString(16))
+    .join(":")}::/64`;
+}
+
 export function createRateLimiter(
   max: number,
   windowMs: number,

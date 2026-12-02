@@ -19,8 +19,9 @@ POSTs JSON to `POST /api/lead`. The server validates the request and emails it t
 through the Mailgun HTTP API, with Reply-To set to the visitor's address so you can just hit reply.
 
 - **Spam protection:** a hidden honeypot field (bots get a fake 200), a minimum 2.5s between page
-  load and submit, 5 submissions per IP per 10 minutes (in memory, per instance), max field
-  lengths, and no links in the name field. Same-origin only.
+  load and submit, max field lengths, no links in the name field, 16 KB body limit, same-origin
+  only. Rate limits (in memory, per instance; IPv6 counted per /64): 30 requests per 10 minutes
+  per IP before validation, and 5 emails sent per IP per 10 minutes.
 - **Never lost:** every submission is also written to stdout as one JSON line
   (`{"event":"lead","outcome":"sent" | "send_failed" | "config_missing" | ...}`). If Mailgun is
   down or misconfigured, the visitor sees an error plus the mailto fallback, and the lead is still
@@ -38,8 +39,10 @@ through the Mailgun HTTP API, with Reply-To set to the visitor's address so you 
 | `MAILGUN_DOMAIN` | `mg.inet-technologies.com` | yes |
 | `MAILGUN_REGION` | `us` or `eu`; must match the region the domain was created in | no (default `us`) |
 | `LEAD_FROM_EMAIL` | `iNet Website <website@mg.inet-technologies.com>` | yes |
-| `LEAD_TO_EMAIL` | `tim@dfwitexpert.com` | no (default `tim@dfwitexpert.com`) |
-| `TRUST_PROXY_HOPS` | `1` | no; see step (d) |
+| `LEAD_TO_EMAIL` | `leads@example.test` (the inbox that receives leads) | yes |
+| `TRUST_PROXY_HOPS` | `1` | no (default `1`; invalid values fall back to `1`); see step (d) |
+
+On boot the server logs a warning naming any missing variables (names only, never values).
 
 ## Go-live steps
 
@@ -63,7 +66,9 @@ through the Mailgun HTTP API, with Reply-To set to the visitor's address so you 
 ### (b) Replit Secrets
 In the Replit project, open **Tools → Secrets** and add:
 `MAILGUN_API_KEY`, `MAILGUN_DOMAIN=mg.inet-technologies.com`, `MAILGUN_REGION=us`,
-`LEAD_FROM_EMAIL=iNet Website <website@mg.inet-technologies.com>`, `LEAD_TO_EMAIL=tim@dfwitexpert.com`.
+`LEAD_FROM_EMAIL=iNet Website <website@mg.inet-technologies.com>`, and `LEAD_TO_EMAIL` set to the
+inbox that should receive leads. `LEAD_TO_EMAIL` is required: there is deliberately no default
+in code, since this repo is public.
 Then make sure they also appear under the deployment's secrets (**Deployments → Settings → Secrets**),
 and add them there if they don't.
 
@@ -92,11 +97,19 @@ prerendered; forms will show their error state and fall back to the mailto link.
 2. **Deploy / Redeploy** and wait for it to go live.
 3. Open https://inet-technologies.com/leak-audit, fill in the form (take a few seconds; very fast
    submits are treated as bots) and submit. You should see "Got it. Your request is in."
-4. Check **tim@dfwitexpert.com**, including Junk. The subject is
+4. Check the `LEAD_TO_EMAIL` inbox, including Junk. The subject is
    `New website lead: Leak Audit request – <company>`. Hit Reply and confirm it addresses the
    submitter.
 5. In the **deployment logs**, find the `{"event":"lead","outcome":"sent",...}` line and check
    that `ip` is your real public IP. If it shows a 10.x/35.x/Google address instead, add the secret
    `TRUST_PROXY_HOPS=2` and redeploy; otherwise everyone shares one rate-limit bucket.
+   Then check that X-Forwarded-For can't be spoofed:
+   ```bash
+   curl -s -X POST https://inet-technologies.com/api/lead \
+     -H 'Content-Type: application/json' -H 'X-Forwarded-For: 1.2.3.4' -d '{}'
+   ```
+   It returns a 400 validation error. The matching `"outcome":"invalid"` log line must show your
+   real IP, **not** `1.2.3.4`. If it shows 1.2.3.4, `TRUST_PROXY_HOPS` is too high: lower it and
+   redeploy.
 6. If you see `"outcome":"config_missing"` or `"send_failed"`, the line just before it says which
    env var is missing or what Mailgun returned (the key itself is never logged).

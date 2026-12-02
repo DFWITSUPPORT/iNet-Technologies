@@ -70,14 +70,19 @@ const FIELD_LABELS: Record<string, string> = {
   email: "Work email",
   segment: "Trade",
   state: "State",
+  phone: "Phone",
+  message: "Message",
 };
 
 export default function LeadForm({ form, request, keyword, buttonLabel, segment = DEFAULT_SEGMENT }: LeadFormProps) {
   const [status, setStatus] = useState<Status>({ kind: "idle" });
-  // Set on mount, not at render: the HTML is prerendered at build time.
+  // Set on mount, not at render: the HTML is prerendered at build time. Until then the submit
+  // button stays disabled, so a pre-hydration submit can't send the fields anywhere.
   const mountedAt = useRef(0);
+  const [ready, setReady] = useState(false);
   useEffect(() => {
     mountedAt.current = Date.now();
+    setReady(true);
   }, []);
 
   const onSubmit = useCallback(
@@ -98,7 +103,7 @@ export default function LeadForm({ form, request, keyword, buttonLabel, segment 
       };
       setStatus({ kind: "submitting" });
       const result = await submitLead(lead, {
-        elapsedMs: mountedAt.current ? Date.now() - mountedAt.current : 0,
+        elapsedMs: Date.now() - mountedAt.current,
         honeypot: String(f.get(HONEYPOT_FIELD) ?? ""),
       });
       if (result.ok) {
@@ -131,10 +136,21 @@ export default function LeadForm({ form, request, keyword, buttonLabel, segment 
 
   const submitting = status.kind === "submitting";
   const fieldLabel = (k: string) => (k === "segment" ? segment.label : FIELD_LABELS[k] ?? k);
+  const errors = status.kind === "error" ? status.fields ?? {} : {};
+  const errorId = (k: string) => `lf-err-${k}`;
+  // Wires a field to its server error message for screen readers.
+  const a11y = (k: string) =>
+    errors[k] ? { "aria-invalid": true as const, "aria-describedby": errorId(k) } : {};
 
   return (
     <div className="space-y-4">
-      <form onSubmit={onSubmit} className="grid gap-4 sm:grid-cols-2" aria-label={request} aria-busy={submitting}>
+      <form
+        method="post"
+        onSubmit={onSubmit}
+        className="grid gap-4 sm:grid-cols-2"
+        aria-label={request}
+        aria-busy={submitting}
+      >
         {/* Anti-spam: invisible to people and screen readers, skipped by keyboard. Not display:none, which some bots detect. */}
         <div aria-hidden="true" className="absolute -left-[10000px] top-auto w-px h-px overflow-hidden">
           <label htmlFor={`lf-${HONEYPOT_FIELD}`}>Leave this field empty</label>
@@ -142,19 +158,19 @@ export default function LeadForm({ form, request, keyword, buttonLabel, segment 
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="lf-name">Name</Label>
-          <Input id="lf-name" name="name" required autoComplete="name" className="h-11" />
+          <Input id="lf-name" name="name" required autoComplete="name" className="h-11" {...a11y("name")} />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="lf-company">Company</Label>
-          <Input id="lf-company" name="company" required autoComplete="organization" className="h-11" />
+          <Input id="lf-company" name="company" required autoComplete="organization" className="h-11" {...a11y("company")} />
         </div>
         <div className="space-y-1.5 sm:col-span-2">
           <Label htmlFor="lf-email">Work email</Label>
-          <Input id="lf-email" name="email" type="email" required autoComplete="email" className="h-11" />
+          <Input id="lf-email" name="email" type="email" required autoComplete="email" className="h-11" {...a11y("email")} />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="lf-trade">{segment.label}</Label>
-          <select id="lf-trade" name="trade" required defaultValue="" className={selectClass}>
+          <select id="lf-trade" name="trade" required defaultValue="" className={selectClass} {...a11y("segment")}>
             <option value="" disabled>
               Select…
             </option>
@@ -165,7 +181,7 @@ export default function LeadForm({ form, request, keyword, buttonLabel, segment 
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="lf-state">State</Label>
-          <select id="lf-state" name="state" required defaultValue="" className={selectClass}>
+          <select id="lf-state" name="state" required defaultValue="" className={selectClass} {...a11y("state")}>
             <option value="" disabled>
               Select…
             </option>
@@ -179,7 +195,7 @@ export default function LeadForm({ form, request, keyword, buttonLabel, segment 
         </div>
         <button
           type="submit"
-          disabled={submitting}
+          disabled={!ready || submitting}
           className="sm:col-span-2 h-12 rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70 disabled:cursor-wait"
         >
           {submitting ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden /> : <Mail className="w-4 h-4" aria-hidden />}
@@ -195,7 +211,7 @@ export default function LeadForm({ form, request, keyword, buttonLabel, segment 
           {status.fields && Object.keys(status.fields).length > 0 && (
             <ul className="list-disc pl-5 text-muted-foreground">
               {Object.entries(status.fields).map(([k, msg]) => (
-                <li key={k}>
+                <li key={k} id={errorId(k)}>
                   {fieldLabel(k)}: {msg}
                 </li>
               ))}

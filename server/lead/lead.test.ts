@@ -5,11 +5,15 @@ import { createServer, type Server } from "http";
 import type { AddressInfo } from "net";
 import { createLeadHandler, type LeadHandlerOptions } from "./handler";
 import { buildLeadEmail, escapeHtml } from "./email";
-import { createRateLimiter } from "./rateLimit";
+import { createRateLimiter, rateKey } from "./rateLimit";
+import { leadSchema, PHONE_RE } from "./schema";
 import { createMailgunTransport, mailSetupFromEnv, type MailTransport, type OutgoingMail } from "./transport";
 import { registerRoutes } from "../routes";
+import { bodyParsers, errorHandler, parseTrustProxyHops, warnMissingLeadEnv } from "../http";
 
 const SECRET = "key-SUPERSECRET-0123456789";
+const TO = "leads@example.test";
+const FULL_ENV = { MAILGUN_API_KEY: SECRET, MAILGUN_DOMAIN: "mg.x", LEAD_FROM_EMAIL: "w@mg.x", LEAD_TO_EMAIL: TO };
 
 const validLead = () => ({
   form: "leak-audit",
@@ -41,22 +45,28 @@ interface Harness {
   close(): Promise<void>;
 }
 
-async function startApp(overrides: Partial<LeadHandlerOptions> = {}): Promise<Harness> {
+async function startApp(
+  overrides: Partial<LeadHandlerOptions> = {},
+  setup: (app: express.Express) => void = () => {},
+): Promise<Harness> {
   const transport = new FakeTransport();
   const leadLogs: string[] = [];
   const errorLogs: string[] = [];
   const app = express();
-  app.use(express.json());
+  setup(app);
+  app.use(...bodyParsers());
   app.post(
     "/api/lead",
     createLeadHandler({
-      getMailSetup: () => ({ transport, from: "website@mg.example.test", to: "tim@dfwitexpert.com" }),
-      rateLimiter: createRateLimiter(100, 60_000),
+      getMailSetup: () => ({ transport, from: "website@mg.example.test", to: TO }),
+      floodLimiter: createRateLimiter(1000, 60_000),
+      sendLimiter: createRateLimiter(1000, 60_000),
       logLead: (l) => leadLogs.push(l),
       logError: (l) => errorLogs.push(l),
       ...overrides,
     }),
   );
+  app.use(errorHandler);
   const server: Server = createServer(app);
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const { port } = server.address() as AddressInfo;
@@ -91,7 +101,7 @@ describe("POST /api/lead", () => {
     assert.deepEqual(await res.json(), { ok: true });
     assert.equal(h.transport.sent.length, 1);
     const mail = h.transport.sent[0];
-    assert.equal(mail.to, "tim@dfwitexpert.com");
+    assert.equal(mail.to, TO);
     assert.equal(mail.replyTo, "pat@acme-hvac.test");
     assert.equal(mail.subject, "New website lead: Leak Audit request – Acme HVAC");
     for (const v of ["Pat Owner", "Acme HVAC", "HVAC", "Texas", "/six-figure-leak-audit"]) {
@@ -178,16 +188,44 @@ describe("POST /api/lead", () => {
 });
 
 describe("rate limiting", () => {
-  it("allows 5 per window per IP, then 429 with Retry-After", async () => {
-    const h = await startApp({ rateLimiter: createRateLimiter(5, 10 * 60_000) });
-    const statuses: number[] = [];
-    for (let i = 0; i < 7; i++) statuses.push((await post(h, validLead())).status);
-    assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429, 429]);
-    const res = await post(h, validLead());
-    assert.ok(Number(res.headers.get("retry-after")) > 0);
-    assert.equal(h.transport.sent.length, 5);
-    assert.ok(outcomes(h).includes("rate_limited"));
-    await h.close();
+  it("send limit: 5 emails per window per IP, then 429 with Retry-After", async () => {
+    const h = await startApp({ sendLimiter: createRateLimiter(5, 10 * 60_000) });
+    try {
+      const statuses: number[] = [];
+      for (let i = 0; i < 7; i++) statuses.push((await post(h, validLead())).status);
+      assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429, 429]);
+      const res = await post(h, validLead());
+      assert.ok(Number(res.headers.get("retry-after")) > 0);
+      assert.equal(h.transport.sent.length, 5);
+      assert.ok(outcomes(h).includes("rate_limited"));
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("invalid and honeypot submissions don't use up the send budget", async () => {
+    const h = await startApp({ sendLimiter: createRateLimiter(5, 10 * 60_000) });
+    try {
+      for (let i = 0; i < 6; i++) await post(h, { ...validLead(), email: "bad" });
+      for (let i = 0; i < 6; i++) await post(h, { ...validLead(), hp_extra: "x" });
+      assert.equal((await post(h, validLead())).status, 200);
+      assert.equal(h.transport.sent.length, 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("flood limit caps every POST before validation", async () => {
+    const h = await startApp({ floodLimiter: createRateLimiter(30, 10 * 60_000) });
+    try {
+      const statuses: number[] = [];
+      for (let i = 0; i < 31; i++) statuses.push((await post(h, { junk: i })).status);
+      assert.equal(statuses.filter((x) => x === 400).length, 30);
+      assert.equal(statuses[30], 429);
+      assert.equal((await post(h, validLead())).status, 429, "valid lead also blocked while flooding");
+    } finally {
+      await h.close();
+    }
   });
 
   it("frees the slot once the window passes", () => {
@@ -199,6 +237,117 @@ describe("rate limiting", () => {
     assert.equal(rl.hit("b"), 0, "other IPs unaffected");
     t = 1001;
     assert.equal(rl.hit("a"), 0);
+  });
+
+  it("keys IPv4 as-is and IPv6 by /64", () => {
+    assert.equal(rateKey("203.0.113.9"), "203.0.113.9");
+    assert.equal(rateKey("::ffff:203.0.113.9"), "203.0.113.9");
+    const a = rateKey("2001:db8:abcd:12:1111:2222:3333:4444");
+    assert.equal(a, "2001:db8:abcd:12::/64");
+    assert.equal(rateKey("2001:db8:abcd:12::1"), a);
+    assert.equal(rateKey("2001:0db8:abcd:0012:ffff::"), a, "leading zeros normalized");
+    assert.notEqual(rateKey("2001:db8:abcd:13::1"), a);
+    assert.equal(rateKey("::1"), "0:0:0:0::/64");
+    assert.equal(rateKey("fe80::1%eth0"), "fe80:0:0:0::/64");
+    assert.equal(rateKey("64:ff9b::192.0.2.1"), "64:ff9b:0:0::/64");
+  });
+
+  it("with one trusted proxy, a spoofed X-Forwarded-For entry is ignored", async () => {
+    const h = await startApp({}, (app) => app.set("trust proxy", 1));
+    try {
+      // The proxy appends the real client; a client-supplied 1.2.3.4 sits to its left.
+      await post(h, validLead(), { "X-Forwarded-For": "1.2.3.4, 203.0.113.7" });
+      assert.equal(JSON.parse(h.leadLogs[0]).ip, "203.0.113.7");
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe("ReDoS and oversized input", () => {
+  const hostile = [
+    " ".repeat(16_000) + "!",
+    "1 ".repeat(8_000) + "x",
+    "x" + " ".repeat(16_000) + "!",
+    "ext." + "\t".repeat(16_000) + "a",
+  ];
+
+  it("PHONE_RE runs in linear time on ~16 KB hostile strings", () => {
+    for (const str of hostile) {
+      const t0 = performance.now();
+      PHONE_RE.test(str);
+      const ms = performance.now() - t0;
+      assert.ok(ms < 50, `PHONE_RE took ${ms.toFixed(1)}ms on a ${str.length}-char payload`);
+    }
+  });
+
+  it("schema rejects ~16 KB hostile fields in under 50 ms (length checked before regexes)", () => {
+    const evil = "a-".repeat(8_000) + "!";
+    for (const patch of [{ phone: hostile[0] }, { name: evil }, { company: evil }, { email: evil }]) {
+      const t0 = performance.now();
+      const r = leadSchema.safeParse({ ...validLead(), ...patch });
+      const ms = performance.now() - t0;
+      assert.equal(r.success, false);
+      assert.ok(ms < 50, `parse took ${ms.toFixed(1)}ms for ${Object.keys(patch)[0]}`);
+    }
+  });
+
+  it("server stays responsive: hostile phone over HTTP answers fast", async () => {
+    const h = await startApp();
+    try {
+      const t0 = performance.now();
+      const res = await post(h, { ...validLead(), phone: " ".repeat(15_000) + "!" });
+      const ms = performance.now() - t0;
+      assert.equal(res.status, 400);
+      assert.ok((await res.json()).fields.phone);
+      assert.ok(ms < 200, `request took ${ms.toFixed(1)}ms`);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("bodies over 16 KB get 413 with a generic error, not the parser message", async () => {
+    const h = await startApp();
+    try {
+      const res = await post(h, { ...validLead(), message: "m".repeat(20_000) });
+      assert.equal(res.status, 413);
+      assert.deepEqual(await res.json(), { ok: false, error: "Bad request." });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("malformed JSON gets a generic 400", async () => {
+    const h = await startApp();
+    try {
+      const res = await post(h, '{"name": "x", oops');
+      assert.equal(res.status, 400);
+      const body = await res.text();
+      assert.deepEqual(JSON.parse(body), { ok: false, error: "Bad request." });
+      assert.ok(!/JSON|token|position/i.test(body));
+    } finally {
+      await h.close();
+    }
+  });
+});
+
+describe("boot config", () => {
+  it("parseTrustProxyHops falls back to 1 on anything odd", () => {
+    assert.equal(parseTrustProxyHops(undefined), 1);
+    assert.equal(parseTrustProxyHops("2"), 2);
+    assert.equal(parseTrustProxyHops(" 0 "), 0);
+    for (const bad of ["", "abc", "true", "-1", "1.5", "999", "NaN"]) assert.equal(parseTrustProxyHops(bad), 1, bad);
+  });
+
+  it("warns with missing env NAMES only", () => {
+    const warnings: string[] = [];
+    warnMissingLeadEnv({ MAILGUN_API_KEY: SECRET }, (m) => warnings.push(m));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /MAILGUN_DOMAIN, LEAD_FROM_EMAIL, LEAD_TO_EMAIL/);
+    assert.ok(!warnings[0].includes(SECRET));
+    const none: string[] = [];
+    warnMissingLeadEnv(FULL_ENV, (m) => none.push(m));
+    assert.equal(none.length, 0);
   });
 });
 
@@ -215,6 +364,7 @@ describe("mail failures never leak secrets", () => {
     assert.ok(!logs.includes(SECRET), "key never logged");
     assert.match(h.errorLogs.join("\n"), /MAILGUN_DOMAIN/);
     assert.match(h.errorLogs.join("\n"), /LEAD_FROM_EMAIL/);
+    assert.match(h.errorLogs.join("\n"), /LEAD_TO_EMAIL/);
     const record = JSON.parse(h.leadLogs[0]);
     assert.equal(record.outcome, "config_missing");
     assert.equal(record.lead.email, "pat@acme-hvac.test", "lead preserved in stdout");
@@ -249,7 +399,7 @@ describe("Mailgun transport", () => {
   };
   const mail: OutgoingMail = {
     from: "website@mg.example.test",
-    to: "tim@dfwitexpert.com",
+    to: TO,
     replyTo: "pat@acme-hvac.test",
     subject: "s",
     text: "t",
@@ -264,7 +414,7 @@ describe("Mailgun transport", () => {
     assert.equal(headers.Authorization, `Basic ${Buffer.from(`api:${SECRET}`).toString("base64")}`);
     const body = calls[0].init.body as URLSearchParams;
     assert.equal(body.get("h:Reply-To"), "pat@acme-hvac.test");
-    assert.equal(body.get("to"), "tim@dfwitexpert.com");
+    assert.equal(body.get("to"), TO);
     assert.equal(body.get("html"), "<p>h</p>");
   });
 
@@ -274,12 +424,16 @@ describe("Mailgun transport", () => {
     assert.equal(calls[0].url, "https://api.eu.mailgun.net/v3/mg.example.test/messages");
   });
 
-  it("env defaults LEAD_TO_EMAIL to tim@dfwitexpert.com and validates region", () => {
-    const ok = mailSetupFromEnv({ MAILGUN_API_KEY: SECRET, MAILGUN_DOMAIN: "mg.x", LEAD_FROM_EMAIL: "w@mg.x" });
-    assert.equal(ok.to, "tim@dfwitexpert.com");
+  it("requires LEAD_TO_EMAIL (no hardcoded recipient) and validates region", () => {
+    const ok = mailSetupFromEnv(FULL_ENV);
+    assert.equal(ok.to, TO);
     assert.equal(ok.transport.name, "mailgun");
     assert.throws(
-      () => mailSetupFromEnv({ MAILGUN_API_KEY: SECRET, MAILGUN_DOMAIN: "mg.x", LEAD_FROM_EMAIL: "w@mg.x", MAILGUN_REGION: "asia" }),
+      () => mailSetupFromEnv({ ...FULL_ENV, LEAD_TO_EMAIL: "" }),
+      (e: Error) => /LEAD_TO_EMAIL/.test(e.message) && !e.message.includes(SECRET),
+    );
+    assert.throws(
+      () => mailSetupFromEnv({ ...FULL_ENV, MAILGUN_REGION: "asia" }),
       (e: Error) => /MAILGUN_REGION/.test(e.message) && !e.message.includes(SECRET),
     );
   });

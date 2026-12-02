@@ -1,7 +1,7 @@
 import type { Request, RequestHandler, Response } from "express";
 import { HONEYPOT_FIELD, type LeadResponse } from "../../shared/leads";
 import { buildLeadEmail } from "./email";
-import { createRateLimiter, type RateLimiter } from "./rateLimit";
+import { createRateLimiter, rateKey, type RateLimiter } from "./rateLimit";
 import { fieldErrors, leadSchema } from "./schema";
 import { mailSetupFromEnv, type MailTransport } from "./transport";
 
@@ -14,7 +14,10 @@ export interface MailSetup {
 export interface LeadHandlerOptions {
   /** Resolved per request so Replit Secrets changes apply on restart and tests can swap it. */
   getMailSetup?: () => MailSetup;
-  rateLimiter?: RateLimiter;
+  /** Loose cap on every POST, before any parsing work (default 30 per 10 min per IP or IPv6 /64). */
+  floodLimiter?: RateLimiter;
+  /** Cap on submissions that would actually send email (default 5 per 10 min). */
+  sendLimiter?: RateLimiter;
   /** Submissions faster than this after the form mounted are treated as bots. */
   minElapsedMs?: number;
   /** Extra origins allowed besides the request's own host. */
@@ -38,7 +41,8 @@ type Outcome =
 
 export function createLeadHandler(opts: LeadHandlerOptions = {}): RequestHandler {
   const getMailSetup = opts.getMailSetup ?? (() => mailSetupFromEnv(process.env));
-  const limiter = opts.rateLimiter ?? createRateLimiter(5, 10 * 60_000);
+  const floodLimiter = opts.floodLimiter ?? createRateLimiter(30, 10 * 60_000);
+  const sendLimiter = opts.sendLimiter ?? createRateLimiter(5, 10 * 60_000);
   const minElapsed = opts.minElapsedMs ?? 2500;
   const now = opts.now ?? (() => new Date());
   const logLead = opts.logLead ?? ((l) => console.log(l));
@@ -70,12 +74,15 @@ export function createLeadHandler(opts: LeadHandlerOptions = {}): RequestHandler
       return reply(res, 415, { ok: false, error: "Expected application/json." });
     }
 
-    const retryAfter = limiter.hit(ip);
-    if (retryAfter) {
-      record("rate_limited", { body: truncateBody(req.body) });
+    const key = rateKey(ip);
+    const tooMany = (retryAfter: number, extra: Record<string, unknown>) => {
+      record("rate_limited", extra);
       res.set("Retry-After", String(retryAfter));
       return reply(res, 429, { ok: false, error: "Too many requests. Please try again in a few minutes." });
-    }
+    };
+
+    const floodWait = floodLimiter.hit(key);
+    if (floodWait) return tooMany(floodWait, { limit: "flood", body: truncateBody(req.body) });
 
     const raw = (req.body ?? {}) as Record<string, unknown>;
     if (typeof raw[HONEYPOT_FIELD] === "string" && raw[HONEYPOT_FIELD].trim() !== "") {
@@ -97,6 +104,9 @@ export function createLeadHandler(opts: LeadHandlerOptions = {}): RequestHandler
       record("spam_too_fast", { lead: leadForLog });
       return reply(res, 400, { ok: false, error: "That was quick. Please wait a moment and submit again." });
     }
+
+    const sendWait = sendLimiter.hit(key);
+    if (sendWait) return tooMany(sendWait, { limit: "send", lead: leadForLog });
 
     let setup: MailSetup;
     try {
