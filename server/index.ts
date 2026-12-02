@@ -6,6 +6,11 @@ import { createServer } from "http";
 const app = express();
 const httpServer = createServer(app);
 
+// req.ip feeds the /api/lead rate limiter. Replit puts one proxy in front of the app; trusting
+// exactly N hops (not `true`) stops clients spoofing X-Forwarded-For. Override with TRUST_PROXY_HOPS.
+app.set("trust proxy", parseInt(process.env.TRUST_PROXY_HOPS || "1", 10));
+app.disable("x-powered-by");
+
 declare module "http" {
   interface IncomingMessage {
     rawBody: unknown;

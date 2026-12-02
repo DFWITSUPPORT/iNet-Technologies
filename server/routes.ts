@@ -1,16 +1,16 @@
 import type { Express } from "express";
-import { createServer, type Server } from "http";
-import { storage } from "./storage";
+import { type Server } from "http";
+import { createLeadHandler } from "./lead/handler";
 
-export async function registerRoutes(
-  httpServer: Server,
-  app: Express
-): Promise<Server> {
-  // put application routes here
-  // prefix all routes with /api
-
-  // use storage to perform CRUD operations on the storage interface
-  // e.g. storage.insertUser(user) or storage.getUserByUsername(username)
+// Registered before the static/Vite handlers in index.ts, so /api/* never falls through to 404.html.
+export async function registerRoutes(httpServer: Server, app: Express): Promise<Server> {
+  app.post("/api/lead", createLeadHandler());
+  app.all("/api/lead", (_req, res) => {
+    res.set("Allow", "POST").status(405).json({ ok: false, error: "Method not allowed." });
+  });
+  app.all("/api/{*path}", (_req, res) => {
+    res.status(404).json({ ok: false, error: "Not found." });
+  });
 
   return httpServer;
 }

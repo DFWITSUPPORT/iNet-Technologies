@@ -63,7 +63,7 @@ export default function LeakAudit() {
             <Guarantee />
           </div>
           <div className="p-6 md:p-8 rounded-2xl bg-card border border-border">
-            <LeadForm request="Six-Figure Leak Audit request" keyword="audit" buttonLabel="Request the Leak Audit" />
+            <LeadForm form="leak-audit" request="Six-Figure Leak Audit request" keyword="audit" buttonLabel="Request the Leak Audit" />
           </div>
         </div>
       </section>

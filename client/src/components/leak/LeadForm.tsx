@@ -1,11 +1,14 @@
-import { useCallback, useState, type FormEvent } from "react";
-import { Check, Copy, Mail } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Check, CheckCircle2, Copy, Loader2, Mail } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { SITE, STATES, TRADES } from "@/lib/site";
-import { submitLead } from "@/lib/leads";
+import { buildLeadMailto, submitLead, type LeadRequest } from "@/lib/leads";
+import { HONEYPOT_FIELD, type LeadFormId } from "@shared/leads";
 
 interface LeadFormProps {
+  /** Which form this is, for the lead email and inbox filtering. */
+  form: LeadFormId;
   /** Shown on the button and used in the email subject. */
   request: string;
   keyword: string;
@@ -55,15 +58,35 @@ export function CopyEmail({ keyword }: { keyword: string }) {
   );
 }
 
-export default function LeadForm({ request, keyword, buttonLabel, segment = DEFAULT_SEGMENT }: LeadFormProps) {
-  const [sent, setSent] = useState(false);
+type Status =
+  | { kind: "idle" }
+  | { kind: "submitting" }
+  | { kind: "success" }
+  | { kind: "error"; message: string; fields?: Record<string, string>; mailto: string };
+
+const FIELD_LABELS: Record<string, string> = {
+  name: "Name",
+  company: "Company",
+  email: "Work email",
+  segment: "Trade",
+  state: "State",
+};
+
+export default function LeadForm({ form, request, keyword, buttonLabel, segment = DEFAULT_SEGMENT }: LeadFormProps) {
+  const [status, setStatus] = useState<Status>({ kind: "idle" });
+  // Set on mount, not at render: the HTML is prerendered at build time.
+  const mountedAt = useRef(0);
+  useEffect(() => {
+    mountedAt.current = Date.now();
+  }, []);
 
   const onSubmit = useCallback(
-    (e: FormEvent<HTMLFormElement>) => {
+    async (e: FormEvent<HTMLFormElement>) => {
       e.preventDefault();
       const f = new FormData(e.currentTarget);
       const get = (k: string) => String(f.get(k) ?? "").trim();
-      submitLead({
+      const lead: LeadRequest = {
+        form,
         name: get("name"),
         company: get("company"),
         email: get("email"),
@@ -72,15 +95,51 @@ export default function LeadForm({ request, keyword, buttonLabel, segment = DEFA
         state: get("state"),
         request,
         keyword,
+      };
+      setStatus({ kind: "submitting" });
+      const result = await submitLead(lead, {
+        elapsedMs: mountedAt.current ? Date.now() - mountedAt.current : 0,
+        honeypot: String(f.get(HONEYPOT_FIELD) ?? ""),
       });
-      setSent(true);
+      if (result.ok) {
+        setStatus({ kind: "success" });
+      } else {
+        setStatus({
+          kind: "error",
+          message: result.error,
+          fields: result.fields as Record<string, string> | undefined,
+          mailto: buildLeadMailto(lead),
+        });
+      }
     },
-    [request, keyword, segment.label],
+    [form, request, keyword, segment.label],
   );
+
+  if (status.kind === "success") {
+    return (
+      <div className="space-y-4">
+        <div role="status" className="rounded-xl border border-accent/30 bg-accent/10 p-6 text-center">
+          <CheckCircle2 className="w-8 h-8 text-accent mx-auto mb-3" aria-hidden />
+          <p className="font-semibold text-foreground mb-1">Got it. Your request is in.</p>
+          <p className="text-sm text-muted-foreground">
+            A person will reply to the email address you gave us.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  const submitting = status.kind === "submitting";
+  const fieldLabel = (k: string) => (k === "segment" ? segment.label : FIELD_LABELS[k] ?? k);
 
   return (
     <div className="space-y-4">
-      <form onSubmit={onSubmit} className="grid gap-4 sm:grid-cols-2" aria-label={request}>
+      <form onSubmit={onSubmit} className="grid gap-4 sm:grid-cols-2" aria-label={request} aria-busy={submitting}>
+        {/* Anti-spam: invisible to people and screen readers, skipped by keyboard. Not display:none, which some bots detect. */}
+        <div aria-hidden="true" className="absolute -left-[10000px] top-auto w-px h-px overflow-hidden">
+          <label htmlFor={`lf-${HONEYPOT_FIELD}`}>Leave this field empty</label>
+          <input id={`lf-${HONEYPOT_FIELD}`} name={HONEYPOT_FIELD} type="text" tabIndex={-1} autoComplete="off" defaultValue="" />
+        </div>
         <div className="space-y-1.5">
           <Label htmlFor="lf-name">Name</Label>
           <Input id="lf-name" name="name" required autoComplete="name" className="h-11" />
@@ -120,20 +179,36 @@ export default function LeadForm({ request, keyword, buttonLabel, segment = DEFA
         </div>
         <button
           type="submit"
-          className="sm:col-span-2 h-12 rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+          disabled={submitting}
+          className="sm:col-span-2 h-12 rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70 disabled:cursor-wait"
         >
-          <Mail className="w-4 h-4" />
-          {buttonLabel}
+          {submitting ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden /> : <Mail className="w-4 h-4" aria-hidden />}
+          {submitting ? "Sending…" : buttonLabel}
         </button>
         <p className="sm:col-span-2 text-xs text-muted-foreground">
-          This opens your email app with the request filled in. Hit send and a person replies,
-          not a drip sequence. No list, no spam.
+          A person replies, not a drip sequence. No list, no spam.
         </p>
       </form>
-      {sent && (
-        <p role="status" className="text-sm text-accent">
-          Your email app should have opened. If it didn't, use the address below.
-        </p>
+      {status.kind === "error" && (
+        <div role="alert" className="rounded-xl border border-destructive/40 bg-destructive/10 p-4 text-sm space-y-2">
+          <p className="font-semibold text-foreground">{status.message}</p>
+          {status.fields && Object.keys(status.fields).length > 0 && (
+            <ul className="list-disc pl-5 text-muted-foreground">
+              {Object.entries(status.fields).map(([k, msg]) => (
+                <li key={k}>
+                  {fieldLabel(k)}: {msg}
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="text-muted-foreground">
+            You can also{" "}
+            <a href={status.mailto} className="text-foreground underline underline-offset-2">
+              send it from your email app
+            </a>{" "}
+            with everything filled in, or use the address below.
+          </p>
+        </div>
       )}
       <CopyEmail keyword={keyword} />
     </div>

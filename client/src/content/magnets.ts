@@ -1,8 +1,12 @@
+import type { LeadFormId } from "@shared/leads";
+
 export type MagnetSlug = "checklist" | "compare" | "sync";
 
 export interface Magnet {
   slug: MagnetSlug;
   path: string;
+  /** Form id sent to /api/lead. */
+  formId: LeadFormId;
   /** The word buyers reply with by email. */
   keyword: string;
   title: string;
@@ -16,6 +20,7 @@ export interface Magnet {
 export const MAGNETS: Record<MagnetSlug, Magnet> = {
   checklist: {
     slug: "checklist",
+    formId: "texas-leak-checklist",
     path: "/texas-leak-checklist",
     keyword: "checklist",
     title: "Texas Field-Service Systems Leak Checklist",
@@ -40,6 +45,7 @@ export const MAGNETS: Record<MagnetSlug, Magnet> = {
   },
   compare: {
     slug: "compare",
+    formId: "jobber-guide",
     path: "/jobber-vs-housecall-pro-vs-servicetitan",
     keyword: "compare",
     title: "Jobber vs Housecall Pro vs ServiceTitan: Questions to Ask Before You Switch",
@@ -60,6 +66,7 @@ export const MAGNETS: Record<MagnetSlug, Magnet> = {
   },
   sync: {
     slug: "sync",
+    formId: "quickbooks-sync",
     path: "/quickbooks-sync-review",
     keyword: "sync",
     title: "QuickBooks + Field Software Sync Review: What Actually Posts, What Doesn't",
